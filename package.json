@@ -1,12 +1,13 @@
 {
   "name": "chatgpt-memory-kit",
-  "version": "1.0.0",
+  "version": "1.2.5",
+  "license": "MIT",
   "private": true,
   "description": "Your own long-term memory server for ChatGPT (Cloudflare Workers + D1)",
   "cloudflare": {
     "bindings": {
       "MEMORY_PASSWORD": {
-        "description": "記憶パスワード（8文字以上）。ChatGPTを接続するときに入力します。チャットには貼らないでください。"
+        "description": "記憶パスワード（16文字以上を推奨）。最初から文字が入っていたら、全部消してから入れてください。ChatGPTを接続するときに使います。チャットには貼らないでください。"
       }
     }
   },

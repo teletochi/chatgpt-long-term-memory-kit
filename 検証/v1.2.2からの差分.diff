@@ -1,0 +1,116 @@
+--- v1.2.2/src/worker.js	2026-12-27 00:00:34.161230241 +0000
++++ v1.2.3/src/worker.js	2026-12-27 00:16:02.296691232 +0000
+@@ -98,8 +98,13 @@
+ 
+ async function passwordFingerprint(env) {
+   if (!(await passwordIsSet(env))) return "unset";
+-  await env.DB.prepare("INSERT OR IGNORE INTO config(k, v) VALUES('gen_salt', ?)").bind(randomHex(32)).run();
+-  const salt = await getConfig(env, "gen_salt");
++  // Read first: normal use must not write, so reading and erasing do not
++  // depend on writes being accepted when the database is full.
++  let salt = await getConfig(env, "gen_salt");
++  if (!salt) {
++    await env.DB.prepare("INSERT OR IGNORE INTO config(k, v) VALUES('gen_salt', ?)").bind(randomHex(32)).run();
++    salt = await getConfig(env, "gen_salt");
++  }
+   const key = `${salt}\n${env.MEMORY_PASSWORD}`;
+   if (fpCache.key === key) return fpCache.fp;
+   const enc = new TextEncoder();
+@@ -187,16 +192,25 @@
+   return [{ id: res.meta.last_row_id, title, stored: true }, false];
+ }
+ 
++const SEARCH_MAX_CHARS = 200;
++const SEARCH_MAX_WORDS = 8;
++
+ async function toolSearch(env, args) {
+-  const words = [...new Set(capText(args.query, 200).split(/[\s\u3000,、。・]+/).filter(Boolean))].slice(0, 8);
+-  const like = (w) => `%${w.replace(/[\\%_]/g, (c) => "\\" + c)}%`;
+-  const hit = "(title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\')";
++  // Too much input is refused with advice, never cut silently.
++  const query = typeof args.query === "string" ? args.query.trim() : "";
++  const words = [...new Set(query.split(/[\s\u3000,、。・]+/).filter(Boolean))];
++  if (query.length > SEARCH_MAX_CHARS || words.length > SEARCH_MAX_WORDS) {
++    return [{ error: `the search query is too long (${query.length} characters, ${words.length} words; limit ${SEARCH_MAX_CHARS} characters and ${SEARCH_MAX_WORDS} words). Nothing was searched, so do not say that nothing is stored. Search again with a few short keywords.`, searched: false }, true];
++  }
++  // instr() instead of LIKE: D1 rejects LIKE patterns over 50 bytes, which is
++  // only 16 Japanese characters. lower() keeps A-Z and a-z equal, as LIKE did.
++  const hit = "(instr(lower(title), lower(?)) > 0 OR instr(lower(content), lower(?)) > 0 OR instr(lower(tags), lower(?)) > 0)";
+   const offset = Number.isInteger(args.offset) && args.offset > 0 ? args.offset : 0;
+   const total = (await env.DB.prepare("SELECT COUNT(*) AS n FROM memories").first()).n;
+   let rows;
+   let matches = total;
+   if (words.length) {
+-    const binds = words.flatMap((w) => [like(w), like(w), like(w)]);
++    const binds = words.flatMap((w) => [w, w, w]);
+     const score = words.map(() => `(CASE WHEN ${hit} THEN 1 ELSE 0 END)`).join(" + ");
+     matches = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM memories WHERE ${words.map(() => hit).join(" OR ")}`).bind(...binds).first()).n;
+     rows = (await env.DB.prepare(`SELECT * FROM (SELECT *, ${score} AS score FROM memories) WHERE score > 0 ORDER BY score DESC, updated_at DESC, id DESC LIMIT 50 OFFSET ?`)
+@@ -301,7 +315,7 @@
+   ]);
+   const histCount = res[0].meta.changes;
+   if (!res[1].meta.changes && !histCount) return [{ error: `memory ${mid} not found` }, true];
+-  return [{ id: mid, erased: true, history_rows_erased: histCount, note: "The memory and its entire history were permanently erased from the database." }, false];
++  return [{ id: mid, erased: true, history_rows_erased: histCount, note: "The memory and its entire history were erased from the database. Tell the user what this does not erase: the ChatGPT conversations where it was mentioned, ChatGPT's own memory, copies elsewhere (including other entries here), and Cloudflare's automatic backup (7 days on the free plan, 30 days on the paid plan)." }, false];
+ }
+ 
+ const TOOLS = [
+@@ -312,7 +326,7 @@
+       "Search the user's long-term memory store. Use this whenever a question may depend on facts the user previously asked to remember, and at the start of a conversation when prior context might matter. Returns up to 50 matching memories, total_matches, and next_offset when more remain. If next_offset is not null, call again with the same query and that offset before saying the results are complete.",
+     inputSchema: {
+       type: "object",
+-      properties: { query: { type: "string", description: "One or more short keywords separated by spaces; synonyms help. An empty string returns the most recent memories." }, offset: { type: "integer", description: "Start position, from next_offset." } },
++      properties: { query: { type: "string", description: "One or more short keywords separated by spaces; synonyms help. Up to 200 characters and 8 words. An empty string returns the most recent memories." }, offset: { type: "integer", description: "Start position, from next_offset." } },
+       required: ["query"],
+     },
+   },
+@@ -404,7 +418,7 @@
+     return [200, {
+       jsonrpc: "2.0",
+       id,
+-      result: { protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name: "memory-mcp", version: "kit-1.2.2" } },
++      result: { protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name: "memory-mcp", version: "kit-1.2.3" } },
+     }];
+   }
+   if (method.startsWith("notifications/")) return [202, null];
+@@ -522,15 +536,19 @@
+     resource: qs.get("resource") || "",
+   };
+   const fields = Object.entries(hidden).map(([k, v]) => `<input type="hidden" name="${k}" value="${esc(v)}">`).join("");
+-  const html = `<!DOCTYPE html><html><head><meta charset="utf-8">
+-<title>Memory access authorization</title></head>
+-<body style="font-family:sans-serif;max-width:420px;margin:60px auto;padding:0 16px">
+-<h2>長期記憶へのアクセス許可</h2>
+-<p>ChatGPT があなたの長期記憶サーバーへ接続しようとしています。記憶パスワードを入力してください。</p>
+-<p><strong>あなた自身が、今ChatGPTの画面で接続を始めた時だけ許可してください。</strong>
++  const html = `<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
++<meta name="viewport" content="width=device-width, initial-scale=1">
++<title>長期記憶への接続許可</title></head>
++<body style="font-family:sans-serif;max-width:420px;margin:40px auto;padding:0 16px;line-height:1.7">
++<h2>長期記憶への接続許可が求められています</h2>
++<p>許可した相手は、あなたの長期記憶を読み書きできるようになります。入力する前に、次の2つを確かめてください。</p>
++<p><strong>1. アドレス欄のURLが、自分のサーバーのものか。</strong><br>
++先頭が <code>https://</code> で、その次から最初の <code>/</code> までの名前（ホスト名）が、控えておいた自分の「〜.workers.dev」と<strong>1文字も違わず、完全に同じ</strong>であることを見ます。似ているだけの時や、後ろに別の文字が続く時は、入力せずに閉じてください。</p>
++<p><strong>2. あなた自身が、今ChatGPTの画面で接続を始めたか。</strong><br>
+ メールやメッセージのリンクから開いた場合は、入力せずに閉じてください。</p>
++<p>2つとも確かめたら、記憶パスワードを入れてください。</p>
+ <form method="POST" action="/authorize">${fields}
+-<input type="password" name="password" style="width:100%;padding:10px;font-size:16px" autocomplete="current-password">
++<input type="password" name="password" aria-label="記憶パスワード" style="width:100%;box-sizing:border-box;padding:10px;font-size:16px" autocomplete="current-password">
+ <button type="submit" style="margin-top:12px;padding:10px 20px;font-size:16px">許可する</button>
+ </form></body></html>`;
+   return htmlResp(200, html);
+@@ -655,7 +673,12 @@
+     "CREATE TABLE IF NOT EXISTS memories (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT, tags TEXT DEFAULT '', created_at INTEGER, updated_at INTEGER)",
+     "CREATE TABLE IF NOT EXISTS memory_history (id INTEGER PRIMARY KEY AUTOINCREMENT, memory_id INTEGER, old_content TEXT, note TEXT, changed_at INTEGER)",
+   ];
+-  for (const sql of stmts) await env.DB.prepare(sql).run();
++  // Skip the CREATE statements when everything is already there (see above).
++  const have = new Set((await env.DB.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all()).results.map((r) => r.name));
++  for (const sql of stmts) {
++    const [, verb, table] = /^(CREATE|DROP) TABLE IF (?:NOT )?EXISTS (\w+)/.exec(sql);
++    if ((verb === "CREATE") !== have.has(table)) await env.DB.prepare(sql).run();
++  }
+   schemaReady = true;
+ }
+ 
