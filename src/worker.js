@@ -114,24 +114,122 @@ async function passwordFingerprint(env) {
   return fpCache.fp;
 }
 
-const LATEST_GEN = "SELECT id, fp FROM generations ORDER BY id DESC LIMIT 1";
-const MAX_GEN = "(SELECT MAX(id) FROM generations)";
+// Raised by one whenever a release fixes the authentication code in a way that
+// older code must not bypass. The highest level ever recorded is kept, and
+// code below it is refused even when its password is the current one.
+const AUTH_LEVEL = 1;
+// Part of every statement that starts or serves an authenticated operation, so
+// the level is compared with what is recorded at that moment, not with an
+// earlier read. A request already running in older code is refused too.
+const LEVEL_OK = "COALESCE((SELECT CAST(v AS INTEGER) FROM config WHERE k = 'auth_level'), 0) <= " + AUTH_LEVEL;
+const LATEST_GEN = "SELECT id, fp, version_id, version_ts_ms, (SELECT CAST(v AS INTEGER) FROM config WHERE k = 'auth_level') AS auth_level FROM auth_generations_v2 ORDER BY id DESC LIMIT 1";
+const MAX_GEN = "(SELECT MAX(id) FROM auth_generations_v2)";
 
-// Returns the current generation id, or null when no password is usable.
-async function currentGen(env) {
+// v1.2.7: which instance may act is decided by the Worker version creation
+// time (version_metadata), not by the password fingerprint alone. An older
+// version that still reaches the same D1 (rollback, version URL, gradual
+// deployment, a copied Worker) must not advance the generation or delete the
+// current connection, and is refused unless its password is the current one.
+// Only a strictly newer version may start a new generation (password changed)
+// or take over the current one (same password redeployed). Missing/invalid
+// metadata, or the same timestamp with a different version id, are refused on
+// the safe side. The comparison, the generation update and
+// the deletion of old codes/tokens happen in one D1 batch (transaction),
+// so a delayed request from an old version cannot slip in between.
+function versionMeta(env) {
+  const m = env.CF_VERSION_METADATA;
+  if (!m || typeof m.id !== "string" || !m.id || m.id.length > 128) return null;
+  const ts = typeof m.timestamp === "string" ? Date.parse(m.timestamp) : NaN;
+  if (!Number.isFinite(ts) || ts <= 0 || ts > Date.now() + 24 * 3600 * 1000) return null;
+  return { id: m.id, tsMs: ts };
+}
+
+async function latestGen(env) {
+  return env.DB.prepare(LATEST_GEN).first();
+}
+
+// True while `gen` is still the newest generation. Checked again right
+// before and after a memory operation, and built into the write statements,
+// so work that started under an old generation is refused once a newer
+// version has taken over.
+async function genStillCurrent(env, gen) {
+  if (gen === null || gen === undefined) return false;
+  const row = await env.DB.prepare("SELECT 1 AS ok WHERE " + GEN_GUARD).bind(gen).first();
+  return !!row;
+}
+const GEN_GUARD = "(EXISTS (SELECT 1 FROM auth_generations_v2 WHERE id = ? AND id = " + MAX_GEN + ") AND " + LEVEL_OK + ")";
+
+// Decides what this instance may do. Returns { gen, state, here, recorded }.
+// - gen: the current generation id, or null when this instance must not act.
+// - state:
+//   "current"  the recorded version is this very version. Only this state may
+//              be reported as "the change is complete".
+//   "older"    another, newer version is recorded, but the password is the
+//              same and the code is not below the recorded level (code-only
+//              rollback, or a newer version was opened but not deployed). It
+//              keeps serving and never writes to the generation.
+//   "unsaved"  this version is newer than the recorded one but could not be
+//              recorded. Requests that match the current generation go on; no
+//              new connection is approved until a later request records it.
+//   "unset" / "metadata" / "refused" / "code": gen is null.
+// - here / recorded: the version seen here and the one recorded in the database.
+async function genState(env) {
+  const meta = versionMeta(env);
+  let row = null;
+  const answer = (state, gen = null) => ({ gen, state, here: meta, recorded: row ? { id: row.version_id, tsMs: row.version_ts_ms } : null });
+  if (!meta) return answer((await passwordIsSet(env)) ? "metadata" : "unset");
   const fp = await passwordFingerprint(env);
-  let row = await env.DB.prepare(LATEST_GEN).first();
-  if (!row || row.fp !== fp) {
-    await env.DB.prepare("INSERT INTO generations(fp, created_at) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM generations WHERE id = " + MAX_GEN + " AND fp = ?)")
-      .bind(fp, nowSec(), fp)
-      .run();
-    await env.DB.batch([
-      env.DB.prepare("DELETE FROM oauth_codes WHERE gen < " + MAX_GEN),
-      env.DB.prepare("DELETE FROM oauth_tokens WHERE gen < " + MAX_GEN),
-    ]);
-    row = await env.DB.prepare(LATEST_GEN).first();
+  row = await latestGen(env);
+  if (row && row.auth_level > AUTH_LEVEL) return answer("code");
+  // The read above only decides whether there is anything to record. What is
+  // written is decided inside the transaction, against the row that is current
+  // at that moment, because another version may have come in between.
+  for (let i = 0; i < 2 && (!row || meta.tsMs > row.version_ts_ms); i++) {
+    try {
+      await recordVersion(env, meta, fp);
+    } catch (e) {
+      // Not saved (for example, writes are refused). Tried twice here, then
+      // again on the next request. Until then, go by what is recorded.
+      console.log("GENERATION NOT SAVED", String(e && e.message));
+    }
+    row = await latestGen(env);
   }
-  return fp !== "unset" && row && row.fp === fp ? row.id : null;
+  if (fp === "unset") return answer("unset");
+  if (!row) return answer("unsaved");
+  if (row.auth_level > AUTH_LEVEL) return answer("code");
+  const newer = meta.tsMs > row.version_ts_ms;
+  if (row.fp !== fp) return answer(newer ? "unsaved" : "refused");
+  if (newer) return answer("unsaved", row.id);
+  if (meta.tsMs < row.version_ts_ms) return answer("older", row.id);
+  // Same time but another version: refuse, the order cannot be known.
+  return meta.id === row.version_id ? answer("current", row.id) : answer("refused");
+}
+
+// One transaction. Every condition looks at the database as it is inside it:
+// 1. same password as the current generation: take over the row only, so codes
+//    and tokens stay valid;
+// 2. otherwise (first version ever, or another password including unset):
+//    start a new generation, only while all recorded versions are older;
+// 3. cut the codes and tokens of earlier generations;
+// 4. raise the recorded level. It is never lowered.
+// Code below the recorded level changes nothing.
+function recordVersion(env, meta, fp) {
+  const isMine = "EXISTS (SELECT 1 FROM auth_generations_v2 WHERE version_id = ? AND version_ts_ms = ? AND fp = ? AND id = " + MAX_GEN + ") AND " + LEVEL_OK;
+  const mine = [meta.id, meta.tsMs, fp];
+  return env.DB.batch([
+    env.DB.prepare("UPDATE auth_generations_v2 SET version_id = ?, version_ts_ms = ? WHERE id = " + MAX_GEN + " AND version_ts_ms < ? AND fp = ? AND " + LEVEL_OK)
+      .bind(meta.id, meta.tsMs, meta.tsMs, fp),
+    env.DB.prepare("INSERT INTO auth_generations_v2(fp, version_id, version_ts_ms, created_at) SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM auth_generations_v2 WHERE version_ts_ms >= ? OR (id = " + MAX_GEN + " AND fp = ?)) AND " + LEVEL_OK)
+      .bind(fp, meta.id, meta.tsMs, nowSec(), meta.tsMs, fp),
+    env.DB.prepare("DELETE FROM oauth_codes_v2 WHERE gen < " + MAX_GEN + " AND " + isMine).bind(...mine),
+    env.DB.prepare("DELETE FROM oauth_tokens_v2 WHERE gen < " + MAX_GEN + " AND " + isMine).bind(...mine),
+    env.DB.prepare("INSERT INTO config(k, v) SELECT 'auth_level', ? WHERE " + isMine + " ON CONFLICT(k) DO UPDATE SET v = excluded.v WHERE CAST(config.v AS INTEGER) < CAST(excluded.v AS INTEGER)")
+      .bind(String(AUTH_LEVEL), ...mine),
+  ]);
+}
+
+async function currentGen(env) {
+  return (await genState(env)).gen;
 }
 
 // ------------------------------------------------------------ tokens
@@ -140,7 +238,7 @@ async function tokenValid(env, tok, kind) {
   if (!tok) return false;
   const gen = await currentGen(env);
   if (gen === null) return false;
-  const row = await env.DB.prepare("SELECT 1 AS ok FROM oauth_tokens WHERE token_hash = ? AND kind = ? AND gen = ? AND revoked = 0 AND expires_at > ?")
+  const row = await env.DB.prepare("SELECT 1 AS ok FROM oauth_tokens_v2 WHERE token_hash = ? AND kind = ? AND gen = ? AND gen = " + MAX_GEN + " AND " + LEVEL_OK + " AND revoked = 0 AND expires_at > ?")
     .bind(await sha256Hex(tok), kind, gen, nowSec())
     .first();
   return !!row;
@@ -153,13 +251,13 @@ async function spendAndIssue(env, spend, markedSql, markedBinds, clientId, gen) 
   const now = nowSec();
   const access = randomUrlSafe(32);
   const refresh = randomUrlSafe(32);
-  const insert = "INSERT INTO oauth_tokens(token_hash, kind, client_id, expires_at, gen) SELECT ?, ?, ?, ?, ? WHERE EXISTS (" + markedSql + ")";
+  const insert = "INSERT INTO oauth_tokens_v2(token_hash, kind, client_id, expires_at, gen) SELECT ?, ?, ?, ?, ? WHERE EXISTS (" + markedSql + ")";
   const res = await env.DB.batch([
     spend,
     env.DB.prepare(insert).bind(await sha256Hex(access), "access", clientId, now + ACCESS_TTL, gen, ...markedBinds),
     env.DB.prepare(insert).bind(await sha256Hex(refresh), "refresh", clientId, now + REFRESH_TTL, gen, ...markedBinds),
-    env.DB.prepare("DELETE FROM oauth_codes WHERE expires_at <= ?").bind(now - 3600),
-    env.DB.prepare("DELETE FROM oauth_tokens WHERE expires_at <= ?").bind(now - 3600),
+    env.DB.prepare("DELETE FROM oauth_codes_v2 WHERE expires_at <= ?").bind(now - 3600),
+    env.DB.prepare("DELETE FROM oauth_tokens_v2 WHERE expires_at <= ?").bind(now - 3600),
   ]);
   if (res[0].meta.changes !== 1) return null;
   return { access_token: access, token_type: "Bearer", expires_in: ACCESS_TTL, refresh_token: refresh, scope: "memory" };
@@ -178,7 +276,7 @@ function tooLong(args) {
   return null;
 }
 
-async function toolAdd(env, args) {
+async function toolAdd(env, args, gen) {
   const long = tooLong(args);
   if (long) return long;
   const title = capText(args.title, 200);
@@ -186,9 +284,10 @@ async function toolAdd(env, args) {
   const tags = capText(args.tags, 500);
   if (!title || !content) return [{ error: "title and content are required" }, true];
   const now = nowSec();
-  const res = await env.DB.prepare("INSERT INTO memories(title, content, tags, created_at, updated_at) VALUES(?, ?, ?, ?, ?)")
-    .bind(title, content, tags, now, now)
+  const res = await env.DB.prepare("INSERT INTO memories(title, content, tags, created_at, updated_at) SELECT ?, ?, ?, ?, ? WHERE " + GEN_GUARD)
+    .bind(title, content, tags, now, now, gen)
     .run();
+  if (!res.meta.changes) return [{ error: "generation changed; nothing was saved", stored: false }, true];
   return [{ id: res.meta.last_row_id, title, stored: true }, false];
 }
 
@@ -238,10 +337,12 @@ async function toolGet(env, args) {
   const hist = (await env.DB.prepare("SELECT old_content, note, changed_at FROM memory_history WHERE memory_id = ? ORDER BY changed_at")
     .bind(mid)
     .all()).results;
+  // Not named "content": ChatGPT has shown results with a top-level "content"
+  // field as an empty object.
   return [{
     id: row.id,
     title: row.title,
-    content: row.content,
+    memory_content: row.content,
     tags: row.tags,
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -249,7 +350,7 @@ async function toolGet(env, args) {
   }, false];
 }
 
-async function toolUpdate(env, args) {
+async function toolUpdate(env, args, gen) {
   const mid = validId(args.id);
   if (!mid) return [{ error: "a positive integer id is required" }, true];
   const long = tooLong(args);
@@ -260,8 +361,8 @@ async function toolUpdate(env, args) {
   const now = nowSec();
   // One transaction: the old content is always kept, or nothing changes.
   const res = await env.DB.batch([
-    env.DB.prepare("INSERT INTO memory_history(memory_id, old_content, note, changed_at) SELECT id, content, ?, ? FROM memories WHERE id = ?").bind(note, now, mid),
-    env.DB.prepare("UPDATE memories SET content = ?, title = COALESCE(NULLIF(?, ''), title), updated_at = ? WHERE id = ?").bind(content, capText(args.title, 200), now, mid),
+    env.DB.prepare("INSERT INTO memory_history(memory_id, old_content, note, changed_at) SELECT id, content, ?, ? FROM memories WHERE id = ? AND " + GEN_GUARD).bind(note, now, mid, gen),
+    env.DB.prepare("UPDATE memories SET content = ?, title = COALESCE(NULLIF(?, ''), title), updated_at = ? WHERE id = ? AND " + GEN_GUARD).bind(content, capText(args.title, 200), now, mid, gen),
   ]);
   if (!res[1].meta.changes) return [{ error: `memory ${mid} not found` }, true];
   return [{ id: mid, updated: true, previous_version_saved: true }, false];
@@ -275,14 +376,14 @@ async function toolList(env, args) {
   return [{ memories: rows, total_memories: total, next_offset: rows.length && next < total ? next : null }, false];
 }
 
-async function toolDelete(env, args) {
+async function toolDelete(env, args, gen) {
   const mid = validId(args.id);
   if (!mid) return [{ error: "a positive integer id is required" }, true];
   const noteText = capText(args.note, 500);
   const note = noteText ? `削除: ${noteText}` : "削除（本人の明示的な指示による）";
   const res = await env.DB.batch([
-    env.DB.prepare("INSERT INTO memory_history(memory_id, old_content, note, changed_at) SELECT id, content, ?, ? FROM memories WHERE id = ?").bind(note, nowSec(), mid),
-    env.DB.prepare("DELETE FROM memories WHERE id = ?").bind(mid),
+    env.DB.prepare("INSERT INTO memory_history(memory_id, old_content, note, changed_at) SELECT id, content, ?, ? FROM memories WHERE id = ? AND " + GEN_GUARD).bind(note, nowSec(), mid, gen),
+    env.DB.prepare("DELETE FROM memories WHERE id = ? AND " + GEN_GUARD).bind(mid, gen),
   ]);
   if (!res[1].meta.changes) return [{ error: `memory ${mid} not found` }, true];
   return [{ id: mid, deleted: true, restorable_from_history: true, note: "Content was moved to the history, so an administrator can restore it. This is a restorable deletion, not complete erasure." }, false];
@@ -303,15 +404,15 @@ function capText(v, max) {
 // Unlike memory_delete (restorable), nothing is kept. Requires confirm:true,
 // which the assistant must only send after the user explicitly confirms
 // erasing that specific memory including its history.
-async function toolErase(env, args) {
+async function toolErase(env, args, gen) {
   const mid = validId(args.id);
   if (!mid) return [{ error: "a positive integer id is required" }, true];
   if (args.confirm !== true) {
     return [{ error: "confirmation required: ask the user to explicitly confirm complete erasure (including history), then call again with confirm=true", erased: false }, true];
   }
   const res = await env.DB.batch([
-    env.DB.prepare("DELETE FROM memory_history WHERE memory_id = ?").bind(mid),
-    env.DB.prepare("DELETE FROM memories WHERE id = ?").bind(mid),
+    env.DB.prepare("DELETE FROM memory_history WHERE memory_id = ? AND " + GEN_GUARD).bind(mid, gen),
+    env.DB.prepare("DELETE FROM memories WHERE id = ? AND " + GEN_GUARD).bind(mid, gen),
   ]);
   const histCount = res[0].meta.changes;
   if (!res[1].meta.changes && !histCount) return [{ error: `memory ${mid} not found` }, true];
@@ -410,7 +511,7 @@ const TOOL_FUNCS = {
   memory_erase: toolErase,
 };
 
-async function mcpHandle(env, payload) {
+async function mcpHandle(env, payload, gen) {
   const method = payload.method || "";
   const id = payload.id;
   if (method === "initialize") {
@@ -418,7 +519,7 @@ async function mcpHandle(env, payload) {
     return [200, {
       jsonrpc: "2.0",
       id,
-      result: { protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name: "memory-mcp", version: "kit-1.2.3" } },
+      result: { protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name: "memory-mcp", version: "kit-1.2.7" } },
     }];
   }
   if (method.startsWith("notifications/")) return [202, null];
@@ -436,7 +537,13 @@ async function mcpHandle(env, payload) {
         result: { content: [{ type: "text", text: JSON.stringify({ error: `unknown tool ${name}` }) }], isError: true },
       }];
     }
-    const [result, isErr] = await fn(env, args);
+    if (!(await genStillCurrent(env, gen))) {
+      return [200, { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify({ error: "generation changed; refused" }) }], isError: true } }];
+    }
+    const [result, isErr] = await fn(env, args, gen);
+    if (!(await genStillCurrent(env, gen))) {
+      return [200, { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify({ error: "generation changed; result discarded" }) }], isError: true } }];
+    }
     console.log(`TOOLCALL ${name} -> isError=${isErr}`);
     return [200, {
       jsonrpc: "2.0",
@@ -562,19 +669,25 @@ async function handleAuthorizeSubmit(env, request) {
   if (!(await takeAttempt(env))) {
     return htmlResp(429, "<!DOCTYPE html><html lang='ja'><meta charset='utf-8'><body style='font-family:sans-serif'>間違いが続いたため、止めています。10分ほど待ってから、もう一度お試しください。</body></html>");
   }
-  const gen = await currentGen(env);
-  if (gen === null || !(await checkPassword(env, get("password")))) {
+  const { gen, state: genIs } = await genState(env);
+  if (gen === null || genIs === "unsaved") {
+    return htmlResp(503, "<!DOCTYPE html><html lang='ja'><meta charset='utf-8'><body style='font-family:sans-serif'>このサーバーでは、今は新しい接続を許可できません。自分のサーバーのトップページを開いて、出ている案内を確かめてください。</body></html>");
+  }
+  if (!(await checkPassword(env, get("password")))) {
     return htmlResp(401, "<!DOCTYPE html><html lang='ja'><meta charset='utf-8'><body style='font-family:sans-serif'>記憶パスワードが違います。ブラウザの「戻る」で戻って、入れ直してください。</body></html>");
   }
   await env.DB.prepare("DELETE FROM auth_attempts").run();
   const redirectUri = get("redirect_uri");
   const state = get("state");
   const code = randomUrlSafe(32);
-  await env.DB.batch([
-    env.DB.prepare("DELETE FROM pending_clients WHERE client_id = ?").bind(get("client_id")),
-    env.DB.prepare("INSERT INTO oauth_codes(code_hash, client_id, redirect_uri, code_challenge, expires_at, gen) VALUES(?, ?, ?, ?, ?, ?)")
-      .bind(await sha256Hex(code), get("client_id"), redirectUri, get("code_challenge"), nowSec() + CODE_TTL, gen),
+  const issued = await env.DB.batch([
+    env.DB.prepare("DELETE FROM pending_clients WHERE client_id = ? AND " + GEN_GUARD).bind(get("client_id"), gen),
+    env.DB.prepare("INSERT INTO oauth_codes_v2(code_hash, client_id, redirect_uri, code_challenge, expires_at, gen) SELECT ?, ?, ?, ?, ?, ? WHERE " + GEN_GUARD)
+      .bind(await sha256Hex(code), get("client_id"), redirectUri, get("code_challenge"), nowSec() + CODE_TTL, gen, gen),
   ]);
+  if (!issued[1].meta.changes) {
+    return htmlResp(401, "<!DOCTYPE html><html lang='ja'><meta charset='utf-8'><body style='font-family:sans-serif'>接続の世代が変わったため、許可できませんでした。ChatGPTの画面から接続をやり直してください。</body></html>");
+  }
   const q = new URLSearchParams({ code });
   if (state) q.set("state", state);
   return new Response(null, { status: 302, headers: { Location: `${redirectUri}?${q}`, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
@@ -619,16 +732,16 @@ async function handleToken(env, request) {
     if (!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)) return bad("PKCE required");
     // Client, redirect, PKCE, expiry, generation and "not used yet" are all
     // conditions of the single statement that spends the code.
-    const spend = env.DB.prepare("UPDATE oauth_codes SET used_by = ? WHERE code_hash = ? AND used_by IS NULL AND client_id = ? AND redirect_uri = ? AND code_challenge = ? AND expires_at > ? AND gen = ? AND gen = " + MAX_GEN)
+    const spend = env.DB.prepare("UPDATE oauth_codes_v2 SET used_by = ? WHERE code_hash = ? AND used_by IS NULL AND client_id = ? AND redirect_uri = ? AND code_challenge = ? AND expires_at > ? AND gen = ? AND gen = " + MAX_GEN + " AND " + LEVEL_OK)
       .bind(mark, codeHash, clientId, redirectUri, await sha256Url(verifier), nowSec(), gen);
-    const pair = await spendAndIssue(env, spend, "SELECT 1 FROM oauth_codes WHERE code_hash = ? AND used_by = ?", [codeHash, mark], clientId, gen);
+    const pair = await spendAndIssue(env, spend, "SELECT 1 FROM oauth_codes_v2 WHERE code_hash = ? AND used_by = ?", [codeHash, mark], clientId, gen);
     return pair ? tokenResp(200, pair) : bad("code is invalid, expired or already used");
   }
   if (grant === "refresh_token") {
     const oldHash = await sha256Hex(get("refresh_token"));
-    const spend = env.DB.prepare("UPDATE oauth_tokens SET revoked = 1, used_by = ? WHERE token_hash = ? AND kind = 'refresh' AND revoked = 0 AND client_id = ? AND expires_at > ? AND gen = ? AND gen = " + MAX_GEN)
+    const spend = env.DB.prepare("UPDATE oauth_tokens_v2 SET revoked = 1, used_by = ? WHERE token_hash = ? AND kind = 'refresh' AND revoked = 0 AND client_id = ? AND expires_at > ? AND gen = ? AND gen = " + MAX_GEN + " AND " + LEVEL_OK)
       .bind(mark, oldHash, clientId, nowSec(), gen);
-    const pair = await spendAndIssue(env, spend, "SELECT 1 FROM oauth_tokens WHERE token_hash = ? AND used_by = ?", [oldHash, mark], clientId, gen);
+    const pair = await spendAndIssue(env, spend, "SELECT 1 FROM oauth_tokens_v2 WHERE token_hash = ? AND used_by = ?", [oldHash, mark], clientId, gen);
     return pair ? tokenResp(200, pair) : bad("refresh token is invalid, expired or already used");
   }
   return tokenResp(400, { error: "unsupported_grant_type" });
@@ -639,7 +752,8 @@ async function handleToken(env, request) {
 async function handleMcp(env, request, BASE) {
   const auth = request.headers.get("Authorization") || "";
   const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-  if (!(await tokenValid(env, token, "access"))) {
+  const gen = await currentGen(env);
+  if (gen === null || !(await tokenValid(env, token, "access"))) {
     const meta = `${BASE}/.well-known/oauth-protected-resource`;
     return jsonResp(401, { error: "unauthorized" }, { "WWW-Authenticate": `Bearer resource_metadata="${meta}", scope="memory"` });
   }
@@ -648,7 +762,7 @@ async function handleMcp(env, request, BASE) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload) || typeof payload.method !== "string") {
     return jsonResp(400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "invalid request" } });
   }
-  const [status, obj] = await mcpHandle(env, payload);
+  const [status, obj] = await mcpHandle(env, payload, gen);
   if (obj === null) return new Response(null, { status: 202 });
   return jsonResp(status, obj);
 }
@@ -662,9 +776,18 @@ async function ensureSchema(env) {
   const stmts = [
     "CREATE TABLE IF NOT EXISTS config (k TEXT PRIMARY KEY, v TEXT)",
     "CREATE TABLE IF NOT EXISTS clients (client_id TEXT PRIMARY KEY, client_secret_hash TEXT, redirect_uris TEXT, created_at INTEGER, auth_method TEXT)",
-    "CREATE TABLE IF NOT EXISTS generations (id INTEGER PRIMARY KEY AUTOINCREMENT, fp TEXT NOT NULL, created_at INTEGER)",
-    "CREATE TABLE IF NOT EXISTS oauth_codes (code_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL, code_challenge TEXT NOT NULL, expires_at INTEGER NOT NULL, gen INTEGER NOT NULL, used_by TEXT)",
-    "CREATE TABLE IF NOT EXISTS oauth_tokens (token_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT NOT NULL, expires_at INTEGER NOT NULL, gen INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, used_by TEXT)",
+    "CREATE TABLE IF NOT EXISTS auth_generations_v2 (id INTEGER PRIMARY KEY AUTOINCREMENT, fp TEXT NOT NULL, version_id TEXT NOT NULL, version_ts_ms INTEGER NOT NULL, created_at INTEGER)",
+    "CREATE TABLE IF NOT EXISTS oauth_codes_v2 (code_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL, code_challenge TEXT NOT NULL, expires_at INTEGER NOT NULL, gen INTEGER NOT NULL, used_by TEXT)",
+    "CREATE TABLE IF NOT EXISTS oauth_tokens_v2 (token_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT NOT NULL, expires_at INTEGER NOT NULL, gen INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, used_by TEXT)",
+    // v1.2.7: auth tables moved to new names so old-version code cannot touch
+    // the current generation/codes/tokens. Old auth tables are dropped; old
+    // connections must re-authorize. Memories are untouched. Note: this does
+    // not by itself stop old code from reading memories if it can still be
+    // reached and re-authorize with an old password -- disable version URLs
+    // and do not roll back to a pre-v1.2.7 version (see README).
+    "DROP TABLE IF EXISTS generations",
+    "DROP TABLE IF EXISTS oauth_codes",
+    "DROP TABLE IF EXISTS oauth_tokens",
     "CREATE TABLE IF NOT EXISTS auth_attempts (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL)",
     // Codes and tokens issued by v1.2.0 or older are dropped for good. Memories are untouched.
     "CREATE TABLE IF NOT EXISTS pending_clients (client_id TEXT PRIMARY KEY, at INTEGER NOT NULL)",
@@ -684,13 +807,25 @@ async function ensureSchema(env) {
 
 async function handleRoot(env, BASE) {
   // Opening this page is enough to notice a changed password and cut old connections.
-  const ok = (await currentGen(env)) !== null;
+  const { state, here, recorded } = await genState(env);
+  const note = {
+    current: "✅ 準備できています。この版が、記録されている版と一致しています。",
+    older: "⚠️ この版でも今の接続は使えますが、記録されている版とは違う、前の版です。変更の完了は、このページでは確かめられません。最新の版を反映して、開き直してください。",
+    unsaved: "⏳ 変更はまだ終わっていません。データベースに記録できませんでした。しばらく待ってから、このページを開き直してください。",
+    unset: "⚠️ 記憶パスワード（MEMORY_PASSWORD）が未設定か、8文字未満か、見本のままです。Cloudflareの画面で設定し直してください。",
+    metadata: "⚠️ 記憶パスワードは設定されていますが、サーバーの版の情報（CF_VERSION_METADATA）を読み取れません。wrangler.toml の [version_metadata] があるか確かめて、もう一度反映してください。",
+    refused: "⚠️ この版は、今は使われていない版です。記憶パスワードを入れ直して、新しい版として反映してください。前の版へは戻さないでください。",
+    code: "⚠️ このサーバーのプログラムは古いため、使えません。最新のプログラムを、新しい版として反映してください。",
+  }[state];
+  // Only the end of the id: its beginning is part of the version URL.
+  const label = (v) => v ? `末尾 <code>${esc(v.id.slice(-12))}</code>、作成 ${new Date(v.tsMs).toISOString()}` : "なし";
   const html = `<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>長期記憶サーバー</title></head>
 <body style="font-family:sans-serif;max-width:560px;margin:60px auto;padding:0 16px;line-height:1.8">
 <h2>あなたの長期記憶サーバー</h2>
-<p>${ok ? "✅ 準備できています。" : "⚠️ 記憶パスワード（MEMORY_PASSWORD）が未設定か、8文字未満です。Cloudflareの画面で設定し直してください。"}</p>
+<p>${note}</p>
+<p>この版：${label(here)}<br>記録されている版：${label(recorded)}</p>
 <p>ChatGPTに登録するURLは次のとおりです（末尾の <code>/mcp</code> まで含めてコピーしてください）。</p>
 <p style="background:#f4f4f4;padding:12px;border-radius:8px;word-break:break-all"><code>${BASE}/mcp</code></p>
 <p>OpenAIやCloudflareの公式のものではありません。動作や安全性の保証はなく、自己責任で使うものです。</p>

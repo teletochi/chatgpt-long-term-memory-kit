@@ -1,0 +1,25 @@
+--- v1.2.3
++++ v1.2.6
+@@ -238,10 +238,12 @@
+   const hist = (await env.DB.prepare("SELECT old_content, note, changed_at FROM memory_history WHERE memory_id = ? ORDER BY changed_at")
+     .bind(mid)
+     .all()).results;
++  // Not named "content": ChatGPT has shown results with a top-level "content"
++  // field as an empty object.
+   return [{
+     id: row.id,
+     title: row.title,
+-    content: row.content,
++    memory_content: row.content,
+     tags: row.tags,
+     created_at: row.created_at,
+     updated_at: row.updated_at,
+@@ -418,7 +420,7 @@
+     return [200, {
+       jsonrpc: "2.0",
+       id,
+-      result: { protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name: "memory-mcp", version: "kit-1.2.3" } },
++      result: { protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name: "memory-mcp", version: "kit-1.2.6" } },
+     }];
+   }
+   if (method.startsWith("notifications/")) return [202, null];

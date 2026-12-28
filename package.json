@@ -1,6 +1,6 @@
 {
   "name": "chatgpt-memory-kit",
-  "version": "1.2.5",
+  "version": "1.2.7",
   "license": "MIT",
   "private": true,
   "description": "Your own long-term memory server for ChatGPT (Cloudflare Workers + D1)",

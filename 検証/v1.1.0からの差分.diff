@@ -1,5 +1,5 @@
---- "v1.2.2/\346\244\234\350\250\274/worker_v1.1.0.mjs"	2026-12-26 23:59:14.547235522 +0000
-+++ v1.2.3/src/worker.js	2026-12-27 00:16:02.296691232 +0000
+--- v1.1.0
++++ v1.2.6
 @@ -1,13 +1,28 @@
  // ChatGPT external long-term memory — beginner kit edition.
  // Cloudflare Workers + D1. MCP over Streamable HTTP (JSON responses).
@@ -252,7 +252,21 @@
  }
  
  async function toolGet(env, args) {
-@@ -157,39 +252,39 @@
+@@ -143,10 +238,12 @@
+   const hist = (await env.DB.prepare("SELECT old_content, note, changed_at FROM memory_history WHERE memory_id = ? ORDER BY changed_at")
+     .bind(mid)
+     .all()).results;
++  // Not named "content": ChatGPT has shown results with a top-level "content"
++  // field as an empty object.
+   return [{
+     id: row.id,
+     title: row.title,
+-    content: row.content,
++    memory_content: row.content,
+     tags: row.tags,
+     created_at: row.created_at,
+     updated_at: row.updated_at,
+@@ -157,39 +254,39 @@
  async function toolUpdate(env, args) {
    const mid = validId(args.id);
    if (!mid) return [{ error: "a positive integer id is required" }, true];
@@ -311,7 +325,7 @@
    return [{ id: mid, deleted: true, restorable_from_history: true, note: "Content was moved to the history, so an administrator can restore it. This is a restorable deletion, not complete erasure." }, false];
  }
  
-@@ -214,13 +309,13 @@
+@@ -214,13 +311,13 @@
    if (args.confirm !== true) {
      return [{ error: "confirmation required: ask the user to explicitly confirm complete erasure (including history), then call again with confirm=true", erased: false }, true];
    }
@@ -332,7 +346,7 @@
  }
  
  const TOOLS = [
-@@ -228,10 +323,10 @@
+@@ -228,10 +325,10 @@
      name: "memory_search",
      annotations: { readOnlyHint: true },
      description:
@@ -345,7 +359,7 @@
        required: ["query"],
      },
    },
-@@ -273,8 +368,8 @@
+@@ -273,8 +370,8 @@
    {
      name: "memory_list",
      annotations: { readOnlyHint: true },
@@ -356,16 +370,16 @@
    },
    {
      name: "memory_delete",
-@@ -323,7 +418,7 @@
+@@ -323,7 +420,7 @@
      return [200, {
        jsonrpc: "2.0",
        id,
 -      result: { protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name: "memory-mcp", version: "kit-1.1.0" } },
-+      result: { protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name: "memory-mcp", version: "kit-1.2.3" } },
++      result: { protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name: "memory-mcp", version: "kit-1.2.6" } },
      }];
    }
    if (method.startsWith("notifications/")) return [202, null];
-@@ -332,8 +427,8 @@
+@@ -332,8 +429,8 @@
    if (method === "tools/call") {
      const params = payload.params || {};
      const name = params.name;
@@ -376,7 +390,7 @@
      if (!fn) {
        return [200, {
          jsonrpc: "2.0",
-@@ -362,7 +457,7 @@
+@@ -362,7 +459,7 @@
  }
  
  function htmlResp(status, html) {
@@ -385,7 +399,7 @@
  }
  
  function esc(s) {
-@@ -372,21 +467,30 @@
+@@ -372,21 +469,30 @@
  async function handleRegister(env, request) {
    let body = {};
    try { body = await request.json(); } catch { body = {}; }
@@ -428,7 +442,7 @@
    const resp = {
      client_id: clientId,
      redirect_uris: redirectUris,
-@@ -403,33 +507,48 @@
+@@ -403,33 +509,48 @@
    return env.DB.prepare("SELECT * FROM clients WHERE client_id = ?").bind(clientId).first();
  }
  
@@ -492,7 +506,7 @@
  <button type="submit" style="margin-top:12px;padding:10px 20px;font-size:16px">許可する</button>
  </form></body></html>`;
    return htmlResp(200, html);
-@@ -438,34 +557,31 @@
+@@ -438,34 +559,31 @@
  async function handleAuthorizeSubmit(env, request) {
    const form = await request.formData();
    const get = (k) => (form.get(k) || "").toString();
@@ -545,7 +559,7 @@
  async function handleToken(env, request) {
    const form = await request.formData();
    const get = (k) => (form.get(k) || "").toString();
-@@ -479,52 +595,43 @@
+@@ -479,52 +597,43 @@
        const idx = decoded.indexOf(":");
        const cid = decodeURIComponent(decoded.slice(0, idx));
        const csec = decodeURIComponent(decoded.slice(idx + 1));
@@ -623,7 +637,7 @@
  }
  
  // ---- MCP endpoint ----
-@@ -538,6 +645,9 @@
+@@ -538,6 +647,9 @@
    }
    let payload = {};
    try { payload = await request.json(); } catch { payload = {}; }
@@ -633,7 +647,7 @@
    const [status, obj] = await mcpHandle(env, payload);
    if (obj === null) return new Response(null, { status: 202 });
    return jsonResp(status, obj);
-@@ -552,17 +662,29 @@
+@@ -552,17 +664,29 @@
    const stmts = [
      "CREATE TABLE IF NOT EXISTS config (k TEXT PRIMARY KEY, v TEXT)",
      "CREATE TABLE IF NOT EXISTS clients (client_id TEXT PRIMARY KEY, client_secret_hash TEXT, redirect_uris TEXT, created_at INTEGER, auth_method TEXT)",
@@ -667,7 +681,7 @@
    const html = `<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
  <meta name="viewport" content="width=device-width, initial-scale=1">
  <title>長期記憶サーバー</title></head>
-@@ -571,6 +693,7 @@
+@@ -571,6 +695,7 @@
  <p>${ok ? "✅ 準備できています。" : "⚠️ 記憶パスワード（MEMORY_PASSWORD）が未設定か、8文字未満です。Cloudflareの画面で設定し直してください。"}</p>
  <p>ChatGPTに登録するURLは次のとおりです（末尾の <code>/mcp</code> まで含めてコピーしてください）。</p>
  <p style="background:#f4f4f4;padding:12px;border-radius:8px;word-break:break-all"><code>${BASE}/mcp</code></p>
@@ -675,7 +689,7 @@
  <p>このページ自体に記憶の中身は表示されません。記憶の読み書きには、あなたが決めた記憶パスワードによる許可が必要です。</p>
  </body></html>`;
    return htmlResp(200, html);
-@@ -586,7 +709,7 @@
+@@ -586,7 +711,7 @@
      try {
        await ensureSchema(env);
        if (request.method === "GET") {
@@ -684,7 +698,7 @@
          if (path === "/.well-known/oauth-protected-resource") {
            return jsonResp(200, { resource: `${BASE}/mcp`, authorization_servers: [BASE], bearer_methods_supported: ["header"] });
          }
-@@ -603,16 +726,16 @@
+@@ -603,16 +728,16 @@
              scopes_supported: ["memory"],
            });
          }

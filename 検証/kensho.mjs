@@ -75,7 +75,7 @@ log('\n【記憶】');
 {const s=await site(),a=await conn(s),T=a.t.access_token,C=(n,x)=>call(s,T,n,x);
  const m=await C('memory_add',{title:'好きな飲み物',content:'好きな飲み物はコーヒー'});ok('追加の結果に番号と stored:true',m.id>0&&m.stored===true);
  for(const q of ['好きな飲み物','飲み物 好み','コーヒー 好き'])ok('検索「'+q+'」',(await C('memory_search',{query:q})).results.length===1);ok('記号の検索（%と_）は、全部に当たらない',(await C('memory_search',{query:'%'})).results.length===0&&(await C('memory_search',{query:'_'})).results.length===0);
- await C('memory_update',{id:m.id,content:'カフェラテ'});const g=await C('memory_get',{id:m.id});ok('訂正と履歴',g.content==='カフェラテ'&&g.previous_versions[0].content==='好きな飲み物はコーヒー');
+ await C('memory_update',{id:m.id,content:'カフェラテ'});const g=await C('memory_get',{id:m.id});ok('訂正と履歴',g.memory_content==='カフェラテ'&&g.previous_versions[0].content==='好きな飲み物はコーヒー');
  ok('完全削除は確認なしでは消えない',(await C('memory_erase',{id:m.id})).erased===false);ok('完全削除',(await C('memory_erase',{id:m.id,confirm:true})).erased===true&&(await C('memory_search',{query:'カフェラテ'})).results.length===0);
  for(let i=0;i<123;i++)await C('memory_add',{title:'架空'+i,content:'共通の言葉 '+(i%2?'奇数':'')});await C('memory_add',{title:'別',content:'無関係'});
  const walk=async(t,x,key)=>{const z=[],ids=[];let o=0,r,guard=0;do{r=await C(t,{...x,offset:o});z.push(r[key].length);ids.push(...r[key].map(v=>v.id));o=r.next_offset;}while(o&&guard++<9);return{z,u:new Set(ids).size,r}};
@@ -91,14 +91,14 @@ log('\n【v1.2.2で直した所】');
  const c=await reg(s,[CG]);ok('1時間たてば、新しくつなげる',!!c.client_id&&!!(await swap(s,c.client_id,(await getCode(s,c.client_id)).code)).access_token);
  if(has)s.db.exec('update pending_clients set at=at-90000');await reg(s,[CG]);ok('許可した相手は、日がたっても消えず、許可し直せる',!!(await swap(s,a.cid,(await getCode(s,a.cid)).code)).access_token,'残り'+cnt()+'件');}
 {const s=await site(),a=await conn(s),T=a.t.access_token,C=(n,x)=>call(s,T,n,x),L='あ'.repeat(20000);
- const m=await C('memory_add',{title:'長い',content:L});ok('20,000字ちょうどは、そのまま残る',m.stored===true&&(await C('memory_get',{id:m.id})).content===L);
+ const m=await C('memory_add',{title:'長い',content:L});ok('20,000字ちょうどは、そのまま残る',m.stored===true&&(await C('memory_get',{id:m.id})).memory_content===L);
  const x=await C('memory_add',{title:'長い',content:L+'い'});ok('20,001字は切らずに断る',x.stored===false&&/too long/.test(x.error||''));ok('長すぎる題名と分類も断る',!(await C('memory_add',{title:'あ'.repeat(201),content:'x'})).id&&!(await C('memory_add',{title:'a',content:'x',tags:'あ'.repeat(501)})).id);
- const u=await C('memory_update',{id:m.id,content:L+'い'});ok('長すぎる訂正は断り、元の内容が残る',!u.updated&&(await C('memory_get',{id:m.id})).content===L);
+ const u=await C('memory_update',{id:m.id,content:L+'い'});ok('長すぎる訂正は断り、元の内容が残る',!u.updated&&(await C('memory_get',{id:m.id})).memory_content===L);
  ok('題名を省いた訂正は、題名を変えない',(await C('memory_update',{id:m.id,content:'短い'})).updated&&(await C('memory_get',{id:m.id})).title==='長い');
  ok('通常の削除は、中身を履歴に残す',(await C('memory_delete',{id:m.id})).deleted===true&&s.db.prepare("select count(*) n from memory_history where memory_id=? and old_content='短い'").get(m.id).n===1);ok('通常の削除の後でも、履歴を完全に消せる',(await C('memory_erase',{id:m.id,confirm:true})).erased===true&&s.db.prepare('select count(*) n from memory_history where memory_id=?').get(m.id).n===0);
  ok('ない番号の訂正・削除・完全削除は、できたと言わない',!(await C('memory_update',{id:999,content:'x'})).updated&&!(await C('memory_delete',{id:999})).deleted&&!(await C('memory_erase',{id:999,confirm:true})).erased);
  let left=0,lost=0;for(let i=0;i<60;i++){const q=await C('memory_add',{title:'t',content:'消すはずの内容'});await Promise.all([C('memory_erase',{id:q.id,confirm:true}),C('memory_update',{id:q.id,content:'新'}),C('memory_update',{id:q.id,content:'新2'})]);if(s.db.prepare('select count(*) n from memory_history where memory_id=?').get(q.id).n)left++;
-  const z=await C('memory_add',{title:'t',content:'元'});await Promise.all([C('memory_update',{id:z.id,content:'A'}),C('memory_update',{id:z.id,content:'B'})]);const g=await C('memory_get',{id:z.id});if(new Set([g.content,...g.previous_versions.map(v=>v.content)]).size!==3)lost++;}
+  const z=await C('memory_add',{title:'t',content:'元'});await Promise.all([C('memory_update',{id:z.id,content:'A'}),C('memory_update',{id:z.id,content:'B'})]);const g=await C('memory_get',{id:z.id});if(new Set([g.memory_content,...g.previous_versions.map(v=>v.content)]).size!==3)lost++;}
  ok('完全削除と訂正が重なっても、中身は残らない（60回）',left===0,left+'回残った');ok('訂正が2つ重なっても、どの内容も失われない（60回）',lost===0,lost+'回欠けた');
  const P=async b=>{try{const r=await go(s,'/mcp',{method:'POST',headers:{authorization:'Bearer '+T},body:b});return r.status}catch{return '落ちた'}};const z=[await P('null'),await P('[]'),await P('こわれた'),await P('{"method":5}')];ok('壊れた入力でも落ちずに断る',z.every(v=>v===400),z.join());
  const o=await rpc(s,T,'tools/call',{name:'constructor',arguments:{}});ok('ない道具の名前は断る',!!(o.result&&o.result.isError));let w;try{w=(await go(s,'/token',{method:'POST',headers:{'content-type':'text/plain'},body:'x'})).status}catch{w='落ちた'}ok('壊れた交換の依頼でも落ちない',w!=='落ちた',w);}
@@ -117,6 +117,14 @@ log('\n【v1.2.3で直した所】');
  ok('許可の画面: 決まった文言',h.includes('長期記憶への接続許可が求められています')&&!/ChatGPT ?が/.test(h));ok('許可の画面: httpsとホスト名の完全一致を案内',/https:\/\//.test(h)&&/ホスト名/.test(h)&&/完全に同じ/.test(h));
  const s2=await site(PW,s.db);s2.env.DB={prepare:q=>{if(/^\s*(INSERT|CREATE|DROP)/i.test(q))throw new Error('full');return bindDb(s.db).prepare(q)},batch:l=>bindDb(s.db).batch(l)};
  ok('書き足しが断られる状態でも、検索と完全削除は使える',(await call(s2,T,'memory_search',{query:'みかん'})).total_matches===1&&(await call(s2,T,'memory_erase',{id:m.id,confirm:true})).erased===true);ok('その時の追加は、保存したと言わない',(await call(s2,T,'memory_add',{title:'x',content:'y'}))===500);}
+
+log('\n【v1.2.6で直した所】');
+{const s=await site(),a=await conn(s),T=a.t.access_token,bad=[],C=async(n,x)=>{const j=await call(s,T,n,x);if(Object.hasOwn(j,'content'))bad.push(n);return j};
+ const m=await C('memory_add',{title:'目印',content:'作り話1'});await C('memory_search',{query:'目印'});await C('memory_update',{id:m.id,content:'作り話2'});await C('memory_list');
+ const g=await C('memory_get',{id:m.id});ok('取得で、内容と訂正前の履歴が返る',g.title==='目印'&&g.memory_content==='作り話2'&&g.previous_versions.length===1&&g.previous_versions[0].content==='作り話1');
+ ok('ない番号の取得は、空ではなくエラー文を返す',/not found/.test((await C('memory_get',{id:999})).error||''));
+ const q=await C('memory_add',{title:'t',content:'c'});await C('memory_delete',{id:q.id});await C('memory_erase',{id:m.id,confirm:true});
+ ok('7つの道具とも、一番外側に content という項目がない（ChatGPTで空になる形）',!bad.length,bad.join()||'0件');}
 
 log('\n【設定】');
 {const s=await site('change-me-to-your-own-password');const t=await(await go(s,'/')).text();ok('見本のパスワードでは動かない',!/準備できています/.test(t)&&!(await conn(s)).t.access_token);

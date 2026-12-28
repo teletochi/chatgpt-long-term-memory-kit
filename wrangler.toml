@@ -1,6 +1,12 @@
 name = "chatgpt-memory"
 main = "src/worker.js"
 compatibility_date = "2026-12-01"
+# Version URLs (preview URLs for old versions) must stay off: an old version
+# reaching the same D1 must not be reachable at all.
+preview_urls = false
+
+[version_metadata]
+binding = "CF_VERSION_METADATA"
 
 [[d1_databases]]
 binding = "DB"

@@ -1,6 +1,6 @@
 // 本物のWorkers実行環境（workerd）とD1の手元版で通す
 import {Miniflare} from 'miniflare';import crypto from 'node:crypto';
-const mk=pw=>({modules:true,scriptPath:'worker_v1.2.3.mjs',modulesRules:[{type:'ESModule',include:['**/*.mjs']}],compatibilityDate:'2026-01-01',d1Databases:{DB:'t'},bindings:{MEMORY_PASSWORD:pw}});
+const mk=pw=>({modules:true,scriptPath:'worker_v1.2.6.mjs',modulesRules:[{type:'ESModule',include:['**/*.mjs']}],compatibilityDate:'2026-01-01',d1Databases:{DB:'t'},bindings:{MEMORY_PASSWORD:pw}});
 const mf=new Miniflare(mk('my-own-pass-1'));const B='https://m.example.workers.dev',CG='https://chatgpt.com/connector/oauth/abc';
 const go=(p,o={})=>mf.dispatchFetch(B+p,{redirect:'manual',...o});const F=o=>({method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams(o).toString()});
 const V='v'.repeat(50),CH=crypto.createHash('sha256').update(V).digest('base64url');
@@ -17,7 +17,7 @@ const k=await code('my-own-pass-1');await mf.setOptions(mk('changed-pass-2'));co
 await mf.setOptions(mk('my-own-pass-1'));console.log('戻した後: 前の接続',await call(last.access_token,'memory_list'),'前の更新',(await renew(last.refresh_token)).error,'前のコード',(await swap(k)).error);
 const n=await swap(await code('my-own-pass-1'));console.log('つなぎ直し後の記憶',JSON.stringify((await call(n.access_token,'memory_list')).total_memories));
 const L=await call(n.access_token,'memory_add',{title:'長い',content:'あ'.repeat(20001)});console.log('20,001字',L.stored,L.error&&L.error.slice(0,40));
-const q=await call(n.access_token,'memory_add',{title:'訂正',content:'一'});await call(n.access_token,'memory_update',{id:q.id,content:'二'});const g=await call(n.access_token,'memory_get',{id:q.id});console.log('訂正',g.title,g.content,g.previous_versions.map(v=>v.content).join());
+const q=await call(n.access_token,'memory_add',{title:'訂正',content:'一'});await call(n.access_token,'memory_update',{id:q.id,content:'二'});const g=await call(n.access_token,'memory_get',{id:q.id});console.log('訂正',g.title,g.memory_content,g.previous_versions.map(v=>v.content).join());
 console.log('完全削除',JSON.stringify(await call(n.access_token,'memory_erase',{id:q.id,confirm:true})).slice(0,60));
 const W='あいうえお'.repeat(12),lw=await call(n.access_token,'memory_add',{title:'長い言葉',content:'前'+W+'後'});for(const z of [16,17,60])console.log('検索',z+'字',JSON.stringify(await call(n.access_token,'memory_search',{query:W.slice(0,z)})).slice(0,60));
 console.log('検索201字',(await call(n.access_token,'memory_search',{query:'い'.repeat(201)})).error?.slice(0,30),'8語',(await call(n.access_token,'memory_search',{query:W.slice(0,24)+' b c d e f g h'})).total_matches);
